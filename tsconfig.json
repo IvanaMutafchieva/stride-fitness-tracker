@@ -2,7 +2,7 @@
   "compilerOptions": {
     "strict": true,
     "target": "esnext",
-    "module": "commonjs",
+    "module": "preserve",
     "jsx": "react-native",
     "noEmit": true,
     "skipLibCheck": true,

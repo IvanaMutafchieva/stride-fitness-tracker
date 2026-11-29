@@ -13,7 +13,6 @@ import {
   Pressable,
   RefreshControl,
   ScrollView,
-  StatusBar,
   StyleSheet,
   Switch,
   Text,
@@ -35,14 +34,19 @@ import {
   createWorkout,
   deleteWorkout,
   fetchWorkouts,
+  loadWorkoutCache,
+  loadStepGoal,
   login,
   readSession,
   register,
+  saveWorkoutCache,
+  saveStepGoal,
   saveSession,
   updateWorkout,
+  updateProfile,
   type Session,
 } from "./src/api";
-import type { RootStackParamList, Workout } from "./src/types";
+import type { ActivityType, RootStackParamList, Workout } from "./src/types";
 
 const C = {
   bg: "#10120F",
@@ -55,6 +59,14 @@ const C = {
   red: "#FF7D72",
   white: "#fff",
 };
+const ACTIVITY_TYPES: ActivityType[] = [
+  "Run",
+  "Swim",
+  "Walk",
+  "Strength",
+  "Cycling",
+  "Other",
+];
 const Stack = createNativeStackNavigator<RootStackParamList>();
 const Tabs = createBottomTabNavigator();
 type AppContextType = {
@@ -63,9 +75,9 @@ type AppContextType = {
   workouts: Workout[];
   loading: boolean;
   refresh: () => Promise<void>;
-  add: (w: Workout) => void;
-  replace: (w: Workout) => void;
-  remove: (w: Workout) => void;
+  add: (w: Workout) => Promise<void>;
+  replace: (w: Workout) => Promise<void>;
+  remove: (w: Workout) => Promise<void>;
 };
 const AppContext = createContext<AppContextType>(null as any);
 const useApp = () => useContext(AppContext);
@@ -85,9 +97,18 @@ function App() {
     if (!session) return;
     setLoading(true);
     try {
-      setWorkouts(await fetchWorkouts(session.token));
+      const nextWorkouts = await fetchWorkouts();
+      setWorkouts(nextWorkouts);
+      await saveWorkoutCache(nextWorkouts);
     } catch (e: any) {
-      Alert.alert("Could not refresh", e.message);
+      const cachedWorkouts = await loadWorkoutCache();
+      if (cachedWorkouts !== null) setWorkouts(cachedWorkouts);
+      Alert.alert(
+        cachedWorkouts === null ? "Could not refresh" : "Offline copy loaded",
+        cachedWorkouts === null
+          ? e.message
+          : `${e.message}\n\nShowing the last successfully loaded workouts saved on this device.`,
+      );
     } finally {
       setLoading(false);
     }
@@ -108,11 +129,21 @@ function App() {
       workouts,
       loading,
       refresh,
-      add: (w: Workout) => setWorkouts((x) => [w, ...x]),
-      replace: (w: Workout) =>
-        setWorkouts((x) => x.map((a) => (a.id === w.id ? w : a))),
-      remove: (w: Workout) =>
-        setWorkouts((x) => x.filter((a) => a.id !== w.id)),
+      add: async (w: Workout) => {
+        const next = [w, ...workouts];
+        await saveWorkoutCache(next);
+        setWorkouts(next);
+      },
+      replace: async (w: Workout) => {
+        const next = workouts.map((a) => (a.id === w.id ? w : a));
+        await saveWorkoutCache(next);
+        setWorkouts(next);
+      },
+      remove: async (w: Workout) => {
+        const next = workouts.filter((a) => a.id !== w.id);
+        await saveWorkoutCache(next);
+        setWorkouts(next);
+      },
     }),
     [session, workouts, loading],
   );
@@ -139,7 +170,6 @@ function App() {
           }}
         >
           <ExpoStatusBar style="light" />
-          <StatusBar barStyle="light-content" backgroundColor={C.bg} />
           {session ? (
             <Stack.Navigator screenOptions={screenOptions}>
               <Stack.Screen
@@ -155,7 +185,15 @@ function App() {
               <Stack.Screen
                 name="AddWorkout"
                 component={AddWorkout}
-                options={{ title: "New workout", presentation: "modal" }}
+                options={({ route }) => ({
+                  title: route.params?.id ? "Edit workout" : "New workout",
+                  presentation: "modal",
+                })}
+              />
+              <Stack.Screen
+                name="EditProfile"
+                component={EditProfile}
+                options={{ title: "Edit profile", presentation: "modal" }}
               />
             </Stack.Navigator>
           ) : (
@@ -212,6 +250,15 @@ function MainTabs() {
           ),
         }}
       />
+        <Tabs.Screen
+          name="Insights"
+          component={InsightsScreen}
+          options={{
+            tabBarIcon: ({ color }) => (
+              <Text style={{ color, fontSize: 18 }}>▥</Text>
+            ),
+          }}
+        />
       <Tabs.Screen
         name="Profile"
         component={ProfileScreen}
@@ -489,11 +536,17 @@ function HomeScreen({ navigation }: any) {
             {session?.name?.split(" ")[0] || "Athlete"}.
           </Text>
         </View>
-        <View style={s.avatar}>
+        <Pressable
+          style={s.avatar}
+          onPress={() => navigation.navigate("Profile")}
+          accessibilityRole="button"
+          accessibilityLabel="Open your profile"
+          hitSlop={8}
+        >
           <Text style={{ color: C.lime, fontWeight: "800" }}>
             {session?.name?.[0] || "A"}
           </Text>
-        </View>
+        </Pressable>
       </View>
       <View style={s.hero}>
         <Text style={s.heroLabel}>TODAY'S MOMENTUM</Text>
@@ -568,7 +621,7 @@ function WorkoutCard({ workout, onPress }: any) {
             month: "short",
             day: "numeric",
           })}{" "}
-          · {workout.duration} min
+          · {workout.duration} min · {workout.activityType ?? "Other"}
         </Text>
       </View>
       <View
@@ -592,6 +645,10 @@ function Empty({ text }: any) {
 }
 function WorkoutList({ navigation }: any) {
   const { workouts, loading, refresh } = useApp();
+  const activeWorkouts = workouts.filter((workout) => !workout.completed);
+  const completedWorkouts = workouts.filter((workout) => workout.completed);
+  const openWorkout = (workout: Workout) =>
+    navigation.getParent()?.navigate("WorkoutDetail", { id: workout.id });
   return (
     <ScrollPage refresh={refresh} refreshing={loading}>
       <Eyebrow>YOUR TRAINING LOG</Eyebrow>
@@ -608,31 +665,289 @@ function WorkoutList({ navigation }: any) {
       </View>
       <Text style={s.body}>Every session moves you forward.</Text>
       <Text style={s.muted}>
-        {workouts.length} SESSIONS · PULL DOWN TO REFRESH
+        {activeWorkouts.length} IN PROGRESS · {completedWorkouts.length} COMPLETED · PULL DOWN TO REFRESH
       </Text>
       <View style={{ height: 16 }} />
-      {workouts.map((w) => (
+      <Text style={s.section}>In progress</Text>
+      {activeWorkouts.map((workout) => (
         <WorkoutCard
-          key={w.id}
-          workout={w}
-          onPress={() =>
-            navigation.getParent()?.navigate("WorkoutDetail", { id: w.id })
-          }
+          key={workout.id}
+          workout={workout}
+          onPress={() => openWorkout(workout)}
         />
       ))}
-      {!workouts.length && !loading ? (
-        <Empty text="Your workout history will show up here." />
+      {!activeWorkouts.length && !loading ? (
+        <Empty text="No workouts in progress. Log a session to get started." />
+      ) : null}
+
+      <Text style={[s.section, { marginTop: 24 }]}>Completed</Text>
+      {completedWorkouts.map((workout) => (
+        <WorkoutCard
+          key={workout.id}
+          workout={workout}
+          onPress={() => openWorkout(workout)}
+        />
+      ))}
+      {!completedWorkouts.length && !loading ? (
+        <Empty text="Completed sessions will appear here." />
       ) : null}
     </ScrollPage>
   );
 }
-function AddWorkout({ navigation }: any) {
-  const { session, add } = useApp();
-  const [title, setTitle] = useState(""),
-    [duration, setDuration] = useState("30"),
-    [notes, setNotes] = useState(""),
-    [intensity, setIntensity] = useState<Workout["intensity"]>("Moderate"),
-    [complete, setComplete] = useState(false),
+function InsightsScreen({ navigation }: any) {
+  const { workouts } = useApp();
+  const [steps, setSteps] = useState<number | null>(null);
+  const [stepStatus, setStepStatus] = useState("Checking step counter…");
+  const [stepGoal, setStepGoal] = useState(10000);
+  const [editingGoal, setEditingGoal] = useState(false);
+  const [goalDraft, setGoalDraft] = useState("10000");
+  const [goalError, setGoalError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    let baselineSteps = 0;
+    let subscription: { remove: () => void } | undefined;
+
+    const startPedometer = async () => {
+      const permission = await Pedometer.requestPermissionsAsync();
+      if (!active) return;
+      if (!permission.granted) {
+        setStepStatus("Allow activity access to see your steps");
+        return;
+      }
+
+      const available = await Pedometer.isAvailableAsync();
+      if (!active) return;
+      if (!available) {
+        setStepStatus("Step counter is not available on this device");
+        return;
+      }
+
+      if (Platform.OS === "ios") {
+        try {
+          const start = new Date();
+          start.setHours(0, 0, 0, 0);
+          const today = await Pedometer.getStepCountAsync(start, new Date());
+          if (!active) return;
+          baselineSteps = today.steps;
+          setSteps(baselineSteps);
+        } catch {
+          baselineSteps = 0;
+        }
+      }
+
+      setStepStatus(
+        Platform.OS === "ios"
+          ? "Steps today"
+          : "Steps since opening the app",
+      );
+      subscription = Pedometer.watchStepCount((result) => {
+        setSteps(baselineSteps + result.steps);
+      });
+    };
+
+    startPedometer().catch(() =>
+      setStepStatus("Step counter is not available on this device"),
+    );
+    return () => {
+      active = false;
+      subscription?.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    loadStepGoal().then((savedGoal) => {
+      setStepGoal(savedGoal);
+      setGoalDraft(String(savedGoal));
+    });
+  }, []);
+
+  const saveGoal = async () => {
+    const value = Number(goalDraft);
+    if (!Number.isInteger(value) || value < 1 || value > 100000) {
+      setGoalError("Enter a whole-number goal from 1 to 100,000.");
+      return;
+    }
+    try {
+      await saveStepGoal(value);
+      setStepGoal(value);
+      setGoalError("");
+      setEditingGoal(false);
+    } catch {
+      setGoalError("Could not save the step goal. Please try again.");
+    }
+  };
+
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const week = Array.from({ length: 7 }, (_, index) => {
+    const date = new Date(today);
+    date.setDate(today.getDate() - (6 - index));
+    const minutes = workouts
+      .filter(
+        (workout) =>
+          workout.completed &&
+          new Date(workout.date).toDateString() === date.toDateString(),
+      )
+      .reduce((sum, workout) => sum + workout.duration, 0);
+    return {
+      label: date.toLocaleDateString(undefined, { weekday: "short" }).slice(0, 1),
+      minutes,
+    };
+  });
+  const weeklyMaximum = Math.max(30, ...week.map((day) => day.minutes));
+  const activityTotals = ACTIVITY_TYPES.map((type) => ({
+    type,
+    minutes: workouts
+      .filter(
+        (workout) =>
+          workout.completed && (workout.activityType ?? "Other") === type,
+      )
+      .reduce((sum, workout) => sum + workout.duration, 0),
+  }));
+  const activityMaximum = Math.max(1, ...activityTotals.map((item) => item.minutes));
+  return (
+    <ScrollPage>
+      <Eyebrow>YOUR TRAINING DATA</Eyebrow>
+      <Text style={s.titleSmall}>Insights</Text>
+      <Text style={s.body}>A look at the work you’ve completed.</Text>
+
+      <View style={s.insightCard}>
+        <View style={s.sectionRow}>
+          <Text style={s.section}>Steps</Text>
+          {editingGoal ? (
+            <View style={s.goalEditRow}>
+              <TextInput
+                value={goalDraft}
+                onChangeText={setGoalDraft}
+                keyboardType="number-pad"
+                maxLength={6}
+                selectTextOnFocus
+                accessibilityLabel="Daily step goal"
+                style={s.goalInput}
+              />
+              <Pressable onPress={saveGoal} accessibilityRole="button">
+                <Text style={s.link}>Save</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  setGoalDraft(String(stepGoal));
+                  setGoalError("");
+                  setEditingGoal(false);
+                }}
+                accessibilityRole="button"
+              >
+                <Text style={s.muted}>Cancel</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <Pressable
+              onPress={() => {
+                setGoalDraft(String(stepGoal));
+                setEditingGoal(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Change daily step goal, currently ${stepGoal}`}
+            >
+              <Text style={s.link}>{stepGoal.toLocaleString()} goal · Edit</Text>
+            </Pressable>
+          )}
+        </View>
+        <Text style={s.insightNumber}>
+          {steps === null ? "—" : steps.toLocaleString()}
+        </Text>
+        <Text style={s.muted}>{stepStatus}</Text>
+        {goalError ? <Text style={s.error}>{goalError}</Text> : null}
+        <View style={s.stepGoalTrack}>
+          <View
+            style={[
+              s.stepGoalFill,
+              { width: `${Math.min(100, ((steps ?? 0) / stepGoal) * 100)}%` },
+            ]}
+          />
+        </View>
+        <Text style={s.chartFoot}>
+          {steps === null
+            ? "Connect a device step counter to see progress."
+            : `${Math.max(0, stepGoal - steps).toLocaleString()} steps to your goal`}
+        </Text>
+      </View>
+
+      <View style={s.insightCard}>
+        <View style={s.sectionRow}>
+          <Text style={s.section}>Training minutes</Text>
+          <Text style={s.muted}>LAST 7 DAYS</Text>
+        </View>
+        <View style={s.chartBars}>
+          {week.map((day, index) => (
+            <View style={s.chartColumn} key={`${day.label}-${index}`}>
+              <Text style={s.chartValue}>{day.minutes || ""}</Text>
+              <View style={s.chartBarTrack}>
+                <View
+                  style={[
+                    s.chartBarFill,
+                    {
+                      height: `${Math.max(5, (day.minutes / weeklyMaximum) * 100)}%`,
+                    },
+                  ]}
+                />
+              </View>
+              <Text style={s.chartLabel}>{day.label}</Text>
+            </View>
+          ))}
+        </View>
+        <Text style={s.chartFoot}>Completed sessions only</Text>
+      </View>
+
+      <View style={s.insightCard}>
+        <View style={s.sectionRow}>
+          <Text style={s.section}>By activity</Text>
+          <Text style={s.muted}>COMPLETED MINUTES</Text>
+        </View>
+        {activityTotals.map((item) => (
+          <View style={s.activityRow} key={item.type}>
+            <View style={s.activityLabelRow}>
+              <Text style={s.activityName}>{item.type}</Text>
+              <Text style={s.muted}>{item.minutes} min</Text>
+            </View>
+            <View style={s.activityTrack}>
+              <View
+                style={[
+                  s.activityFill,
+                  { width: `${(item.minutes / activityMaximum) * 100}%` },
+                ]}
+              />
+            </View>
+          </View>
+        ))}
+        {!workouts.some((workout) => workout.completed) ? (
+          <Text style={s.chartFoot}>
+            Mark a workout complete to add it to your charts.
+          </Text>
+        ) : null}
+      </View>
+
+      <PrimaryButton
+        title="＋   Log a workout"
+        onPress={() => navigation.getParent()?.navigate("AddWorkout")}
+      />
+    </ScrollPage>
+  );
+}
+
+function AddWorkout({ navigation, route }: any) {
+  const { workouts, add, replace } = useApp();
+  const editing = workouts.find((item) => item.id === route.params?.id);
+  const [title, setTitle] = useState(editing?.title ?? ""),
+    [activityType, setActivityType] = useState<ActivityType>(
+      editing?.activityType ?? "Other",
+    ),
+    [duration, setDuration] = useState(String(editing?.duration ?? 30)),
+    [notes, setNotes] = useState(editing?.notes ?? ""),
+    [intensity, setIntensity] = useState<Workout["intensity"]>(
+      editing?.intensity ?? "Moderate",
+    ),
+    [complete, setComplete] = useState(editing?.completed ?? false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const save = async () => {
@@ -652,15 +967,29 @@ function AddWorkout({ navigation }: any) {
     }
     setBusy(true);
     try {
-      const w = await createWorkout(
-        session!.token,
-        title.trim(),
-        mins,
-        intensity,
-        notes.trim(),
-      );
-      w.completed = complete;
-      add(w);
+      if (editing) {
+        const updated = {
+          ...editing,
+          title: title.trim(),
+          activityType,
+          duration: mins,
+          intensity,
+          notes: notes.trim(),
+          completed: complete,
+        };
+        const savedWorkout = await updateWorkout(updated);
+        await replace(savedWorkout);
+      } else {
+        const workout = await createWorkout(
+          title.trim(),
+          activityType,
+          mins,
+          intensity,
+          notes.trim(),
+          complete,
+        );
+        await add(workout);
+      }
       navigation.goBack();
     } catch (e: any) {
       setError(e.message);
@@ -670,9 +999,15 @@ function AddWorkout({ navigation }: any) {
   };
   return (
     <ScrollPage>
-      <Eyebrow>RECORD A SESSION</Eyebrow>
-      <Text style={s.titleSmall}>Log a workout</Text>
-      <Text style={s.body}>A few details make progress easier to see.</Text>
+      <Eyebrow>{editing ? "UPDATE YOUR SESSION" : "RECORD A SESSION"}</Eyebrow>
+      <Text style={s.titleSmall}>
+        {editing ? "Edit workout" : "Log a workout"}
+      </Text>
+      <Text style={s.body}>
+        {editing
+          ? "Update the details from this session."
+          : "A few details make progress easier to see."}
+      </Text>
       <View style={s.form}>
         <Field
           label="WORKOUT NAME"
@@ -680,6 +1015,25 @@ function AddWorkout({ navigation }: any) {
           onChangeText={setTitle}
           placeholder="e.g. Easy morning run"
         />
+        <Text style={s.label}>ACTIVITY TYPE</Text>
+        <View style={[s.chips, s.chipsWrap]}>
+          {ACTIVITY_TYPES.map((type) => (
+            <Pressable
+              key={type}
+              onPress={() => setActivityType(type)}
+              style={[s.chip, activityType === type && s.chipOn]}
+            >
+              <Text
+                style={[
+                  s.chipText,
+                  activityType === type && { color: C.bg },
+                ]}
+              >
+                {type}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
         <Field
           label="DURATION · MINUTES"
           value={duration}
@@ -724,7 +1078,7 @@ function AddWorkout({ navigation }: any) {
         </View>
         {error ? <Text style={s.error}>{error}</Text> : null}
         <PrimaryButton
-          title={busy ? "Saving…" : "Save workout"}
+          title={busy ? "Saving…" : editing ? "Save changes" : "Save workout"}
           onPress={save}
           disabled={busy}
         />
@@ -735,8 +1089,7 @@ function AddWorkout({ navigation }: any) {
 function WorkoutDetail({ route, navigation }: any) {
   const { session, workouts, replace, remove } = useApp();
   const workout = workouts.find((w) => w.id === route.params.id);
-  const [done, setDone] = useState(!!workout?.completed),
-    [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(false);
   if (!workout)
     return (
       <ScrollPage>
@@ -744,12 +1097,11 @@ function WorkoutDetail({ route, navigation }: any) {
       </ScrollPage>
     );
   const toggle = async () => {
-    const next = { ...workout, completed: !done };
+    const next = { ...workout, completed: !workout.completed };
     setBusy(true);
     try {
-      await updateWorkout(session!.token, next);
-      replace(next);
-      setDone(next.completed);
+      const savedWorkout = await updateWorkout(next);
+      await replace(savedWorkout);
     } catch (e: any) {
       Alert.alert("Update failed", e.message);
     } finally {
@@ -767,8 +1119,8 @@ function WorkoutDetail({ route, navigation }: any) {
           style: "destructive",
           onPress: async () => {
             try {
-              await deleteWorkout(session!.token, workout);
-              remove(workout);
+              await deleteWorkout(workout);
+              await remove(workout);
               navigation.goBack();
             } catch (e: any) {
               Alert.alert("Delete failed", e.message);
@@ -794,16 +1146,20 @@ function WorkoutDetail({ route, navigation }: any) {
       <View style={s.metrics}>
         <Metric value={`${workout.duration}`} label="MINUTES" />
         <Metric value={workout.intensity} label="INTENSITY" />
-        <Metric value={done ? "Done" : "Open"} label="STATUS" />
+        <Metric value={workout.completed ? "Done" : "Open"} label="STATUS" />
       </View>
       <Text style={s.section}>Session notes</Text>
       <Text style={s.body}>{workout.notes}</Text>
       <View style={{ height: 28 }} />
       <PrimaryButton
+        title="Edit workout"
+        onPress={() => navigation.navigate("AddWorkout", { id: workout.id })}
+      />
+      <PrimaryButton
         title={
           busy
             ? "Updating…"
-            : done
+            : workout.completed
               ? "Mark as not completed"
               : "Mark as completed"
         }
@@ -824,7 +1180,7 @@ function Metric({ value, label }: any) {
     </View>
   );
 }
-function ProfileScreen() {
+function ProfileScreen({ navigation }: any) {
   const { session, setSession, workouts } = useApp();
   const logout = () =>
     Alert.alert("Sign out?", "Your session will be cleared from this device.", [
@@ -851,6 +1207,10 @@ function ProfileScreen() {
         <Text style={s.heading}>{session?.name}</Text>
         <Text style={s.body}>{session?.email}</Text>
       </View>
+      <PrimaryButton
+        title="Edit profile"
+        onPress={() => navigation.getParent()?.navigate("EditProfile")}
+      />
       <View style={s.metrics}>
         <Metric value={`${workouts.length}`} label="SESSIONS" />
         <Metric
@@ -868,6 +1228,65 @@ function ProfileScreen() {
       <Pressable onPress={logout} style={s.logout}>
         <Text style={s.deleteText}>Sign out</Text>
       </Pressable>
+    </ScrollPage>
+  );
+}
+function EditProfile({ navigation }: any) {
+  const { session, setSession } = useApp();
+  const [name, setName] = useState(session?.name ?? "");
+  const [email, setEmail] = useState(session?.email ?? "");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const save = async () => {
+    setError("");
+    if (name.trim().length < 2) {
+      setError("Name must contain at least 2 characters.");
+      return;
+    }
+    if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
+      setError("Enter a valid email address.");
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const updated = await updateProfile(session!, name, email);
+      setSession(updated);
+      navigation.goBack();
+    } catch {
+      setError("Could not save your profile. Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ScrollPage>
+      <Eyebrow>YOUR ACCOUNT</Eyebrow>
+      <Text style={s.titleSmall}>Edit profile</Text>
+      <Text style={s.body}>Update the name and email shown on your profile.</Text>
+      <View style={s.form}>
+        <Field
+          label="FULL NAME"
+          value={name}
+          onChangeText={setName}
+          placeholder="Alex Morgan"
+        />
+        <Field
+          label="EMAIL"
+          value={email}
+          onChangeText={setEmail}
+          placeholder="alex@example.com"
+          keyboardType="email-address"
+        />
+        {error ? <Text style={s.error}>{error}</Text> : null}
+        <PrimaryButton
+          title={busy ? "Saving…" : "Save profile"}
+          onPress={save}
+          disabled={busy}
+        />
+      </View>
     </ScrollPage>
   );
 }
@@ -925,7 +1344,7 @@ const s = StyleSheet.create({
     fontWeight: "800",
     letterSpacing: -0.6,
   },
-  heading: { fontSize: 25, lineHeight: 30, color: C.text, fontWeight: "750" },
+  heading: { fontSize: 25, lineHeight: 30, color: C.text, fontWeight: "700" },
   body: { fontSize: 14, lineHeight: 21, color: C.muted, marginTop: 8 },
   form: { marginTop: 28 },
   label: {
@@ -1012,8 +1431,82 @@ const s = StyleSheet.create({
     alignItems: "center",
     marginBottom: 13,
   },
-  section: { color: C.text, fontSize: 17, fontWeight: "750", marginBottom: 13 },
+  section: { color: C.text, fontSize: 17, fontWeight: "700", marginBottom: 13 },
   muted: { color: C.muted, fontSize: 11, marginTop: 5 },
+  insightCard: {
+    backgroundColor: C.panel,
+    borderRadius: 20,
+    padding: 18,
+    marginTop: 20,
+  },
+  goalEditRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  goalInput: {
+    minWidth: 64,
+    borderWidth: 1,
+    borderColor: C.line,
+    borderRadius: 9,
+    color: C.text,
+    fontSize: 13,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    textAlign: "center",
+  },
+  insightNumber: { color: C.text, fontSize: 36, fontWeight: "800" },
+  stepGoalTrack: {
+    height: 9,
+    borderRadius: 9,
+    backgroundColor: C.card,
+    overflow: "hidden",
+    marginTop: 15,
+  },
+  stepGoalFill: {
+    height: "100%",
+    backgroundColor: C.lime,
+    borderRadius: 9,
+  },
+  chartFoot: { color: C.muted, fontSize: 11, marginTop: 12 },
+  chartBars: {
+    height: 150,
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: 8,
+    marginTop: 7,
+  },
+  chartColumn: { flex: 1, height: "100%", alignItems: "center" },
+  chartValue: { height: 18, color: C.muted, fontSize: 9 },
+  chartBarTrack: {
+    flex: 1,
+    width: "72%",
+    backgroundColor: C.card,
+    borderRadius: 6,
+    overflow: "hidden",
+    justifyContent: "flex-end",
+  },
+  chartBarFill: {
+    width: "100%",
+    backgroundColor: C.lime,
+    borderRadius: 6,
+  },
+  chartLabel: { color: C.muted, fontSize: 10, marginTop: 7 },
+  activityRow: { marginBottom: 14 },
+  activityLabelRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 7,
+  },
+  activityName: { color: C.text, fontSize: 12, fontWeight: "700" },
+  activityTrack: {
+    height: 7,
+    backgroundColor: C.card,
+    borderRadius: 7,
+    overflow: "hidden",
+  },
+  activityFill: { height: "100%", backgroundColor: C.lime, borderRadius: 7 },
   stepCard: {
     borderRadius: 19,
     backgroundColor: C.panel,
@@ -1059,6 +1552,7 @@ const s = StyleSheet.create({
     justifyContent: "center",
   },
   chips: { flexDirection: "row", gap: 9, marginBottom: 20 },
+  chipsWrap: { flexWrap: "wrap" },
   chip: {
     paddingHorizontal: 16,
     paddingVertical: 11,
