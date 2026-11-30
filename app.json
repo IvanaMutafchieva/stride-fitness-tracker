@@ -5,13 +5,27 @@
     "version": "1.0.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
-    "splash": { "backgroundColor": "#10120F" },
-    "ios": { "supportsTablet": true },
-    "android": {
-      "package": "com.example.stridefit",
-      "permissions": ["android.permission.ACTIVITY_RECOGNITION"]
+    "splash": {
+      "backgroundColor": "#10120F"
     },
-    "plugins": ["expo-secure-store", "expo-sensors"],
-    "extra": { "eas": { "projectId": "REPLACE_WITH_EAS_PROJECT_ID" } }
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.ivanamutafchieva.stridefit",
+      "permissions": [
+        "android.permission.ACTIVITY_RECOGNITION"
+      ]
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-sensors"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "685ef17e-6f09-4c48-806f-8a323a2e1dd3"
+      }
+    },
+    "owner": "ivana_m"
   }
 }
